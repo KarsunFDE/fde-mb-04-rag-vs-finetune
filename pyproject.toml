@@ -1,0 +1,5 @@
+# GIVEN — minimal project config so `pytest` finds the `app` package from the repo root.
+# (No build/packaging here; the starter runs from a venv + requirements.txt.)
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

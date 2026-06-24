@@ -1,0 +1,24 @@
+name: validate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  starter-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Starter gate (crux unsolved, tests red as expected)
+        # On the shared starter this asserts the crux is NOT pre-solved and the
+        # contract tests genuinely fail. Submission branches use --submission locally.
+        env:
+          BEDROCK_OFFLINE: "1"
+        run: sh scripts/validate.sh --starter

@@ -1,0 +1,22 @@
+# secrets
+.env
+*.pem
+*.key
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# local store + data artifacts
+data/index.db
+data/*.db
+*.sqlite
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/

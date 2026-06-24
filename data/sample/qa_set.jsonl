@@ -1,0 +1,18 @@
+# Labeled Q&A set for mb-04 (one JSON object per line; lines starting with # are comments).
+# Fields: id, question, gold_answer, supporting_doc, volatile
+# `volatile: true` => the answer CHANGES over time. These are where a stale fine-tuned
+# snapshot goes wrong and RAG (re-reading the current doc) stays right — the
+# knowledge-update-frequency axis that should drive the recommendation. Keep a deliberate
+# mix of volatile and stable items so eval can report them separately.
+{"id": "q1", "question": "What is the current Growth plan price per seat per month?", "gold_answer": "The current Growth plan price is $89 per seat per month.", "supporting_doc": "pricing", "volatile": true}
+{"id": "q2", "question": "How many monthly events does the Starter plan include?", "gold_answer": "The Starter plan includes 1 million events per month.", "supporting_doc": "pricing", "volatile": true}
+{"id": "q3", "question": "What is the current generally-available release version?", "gold_answer": "The current generally-available release is version 7.4, shipped June 2026.", "supporting_doc": "product", "volatile": true}
+{"id": "q4", "question": "What is the current uptime SLA for Enterprise customers?", "gold_answer": "The current uptime SLA for Enterprise customers is 99.9% per calendar month.", "supporting_doc": "support", "volatile": true}
+{"id": "q5", "question": "What is the first-response target for a P1 critical ticket?", "gold_answer": "The current first-response target for a P1 critical production-down ticket is 1 hour.", "supporting_doc": "support", "volatile": true}
+{"id": "q6", "question": "Which SOC 2 certification does Nimbus currently hold?", "gold_answer": "Nimbus Analytics is currently SOC 2 Type II certified.", "supporting_doc": "security", "volatile": true}
+{"id": "q7", "question": "How is customer data encrypted at rest?", "gold_answer": "All data is encrypted at rest using AES-256.", "supporting_doc": "security", "volatile": false}
+{"id": "q8", "question": "What is the maximum size of a single event payload?", "gold_answer": "A single event payload may not exceed 32 KB.", "supporting_doc": "product", "volatile": false}
+{"id": "q9", "question": "What authenticates event ingestion in Nimbus?", "gold_answer": "The write key authenticates event ingestion; treat it as a secret.", "supporting_doc": "onboarding", "volatile": false}
+{"id": "q10", "question": "How long are audit logs retained?", "gold_answer": "Audit logs record every administrative action and are retained for 12 months.", "supporting_doc": "security", "volatile": false}
+{"id": "q11", "question": "How do you escalate an open support ticket?", "gold_answer": "Reply to any open ticket with the word ESCALATE to route it to a senior engineer.", "supporting_doc": "support", "volatile": false}
+{"id": "q12", "question": "Does Nimbus currently offer HIPAA compliance?", "gold_answer": "HIPAA compliance is not currently offered.", "supporting_doc": "security", "volatile": true}

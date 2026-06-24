@@ -1,0 +1,5 @@
+# mb-04 RAG vs fine-tune — pinned deps (Python 3.11+)
+boto3==1.34.144          # AWS Bedrock runtime client
+numpy==1.26.4            # cosine retrieval in the local store + embedding-similarity scoring
+python-dotenv==1.0.1     # optional .env loading in config
+pytest==8.2.2            # contract tests
