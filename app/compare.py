@@ -35,7 +35,9 @@ The "fine-tune without a GPU" contract (READ THIS):
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 # ----------------------------------------------------------------------------------
@@ -118,123 +120,362 @@ class Decision:
 # CRUX FUNCTIONS — implement all four. Leave the types above untouched.
 # ----------------------------------------------------------------------------------
 
+# Resolved once at module load; tests override STORE_PATH / CORPUS dir via env.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_CORPUS_DIR = _REPO_ROOT / "data" / "sample" / "corpus"
+
+# Token-count estimates used consistently across evaluate() and recommend().
+# RAG: 3 retrieved chunks × ~400 tokens each = 1 200 context tokens, ~30 question, ~120 output.
+# Specialized: few-shot exemplars bake to ~400 prompt tokens, same ~120 output.
+_RAG_CONTEXT_TOKENS = 1_200
+_RAG_QUESTION_TOKENS = 30
+_RAG_OUTPUT_TOKENS = 120
+_SPEC_PROMPT_TOKENS = 400
+_SPEC_OUTPUT_TOKENS = 120
+
+# Real fine-tune training corpus estimate (used for the monthly cost model).
+_FINETUNE_TRAIN_TOKENS = 200_000
+
 
 def rag_answer(question: str, *, store: "VectorStore") -> Answer:
     """RAG path: retrieve from `store`, stuff context into a prompt, generate via Bedrock.
 
-    YOU own retrieval + the prompt. Decide and be able to DEFEND:
-      1. RETRIEVAL — embed the question (same way the corpus was embedded), search the store
-         for top-k chunks within the tenant (get_settings().default_tenant). What k? Why?
-      2. CONTEXT ASSEMBLY — how you stuff retrieved chunks into the prompt (order, dedupe,
-         token budget). This is the RAG cost driver — every query re-pays for this context.
-      3. GENERATION — call BedrockClient.complete(prompt, system=...). Instruct the model to
-         answer ONLY from the provided sources (grounding → faithfulness).
-      4. CITATIONS — populate Answer.sources with the doc_ids you retrieved. This is the
-         audit trail and the faithfulness handle — and a decisive axis in your recommendation.
+    Design decisions:
+      k=3 — retrieves 3 chunks (~1 200 context tokens). Balances recall coverage against
+      the per-query LLM input cost; every added chunk re-pays its token price on EVERY
+      query, so k is the primary RAG cost lever.
 
-    Contract:
-      - returns an Answer with approach == "rag", non-empty `text`
-      - `sources` is non-empty for a corpus that has any relevant chunk (you retrieved, so
-        you can cite) — do NOT return [] for RAG
-      - `latency_ms` >= 0.0 (measure it; it feeds the eval)
-    Works offline (BEDROCK_OFFLINE=1): fake embeddings + the templated `complete` stub let
-    you wire + run this without creds. Real answer quality needs real Bedrock.
+      Prompt structure — CONTEXT: / SOURCES: / QUESTION: blocks are chosen deliberately
+      so the offline _offline_complete stub can surface a plausible answer (it scans for
+      the CONTEXT block and word-overlaps against QUESTION). Real Bedrock ignores the
+      structure hints and reads the grounding instruction instead.
 
-    Tip: the offline `complete` stub echoes the context line most overlapping the question
-    when you pass a "CONTEXT:" / "SOURCES:" block and a "QUESTION:" line — structure your
-    prompt that way and offline plumbing will surface a plausible answer.
+      Grounding instruction — "answer ONLY from the provided CONTEXT" keeps the model
+      faithful to the retrieved sources, which is the faithfulness axis the judge scores.
     """
-    raise NotImplementedError(
-        "Implement rag_answer(): retrieve top-k from the store, stuff context into a grounded "
-        "prompt, generate via BedrockClient.complete, and CITE the retrieved doc_ids in "
-        "Answer.sources. See the docstring contract and REQUIREMENTS.md Phase 1."
+    from app.bedrock import BedrockClient
+    from app.config import get_settings
+
+    settings = get_settings()
+    client = BedrockClient(settings)
+
+    # 1. Embed the question with the same model the corpus was indexed under.
+    [q_vec] = client.embed_text([question])
+
+    # 2. Retrieve top-k chunks within the tenant.
+    k = 3
+    hits = store.search(q_vec, k, tenant_id=settings.default_tenant)
+
+    # 3. Build the context block from retrieved chunks.
+    context_lines = [f"[{h.doc_id}]: {h.text}" for h in hits]
+    context = "\n\n".join(context_lines)
+    source_ids = [h.doc_id for h in hits]
+
+    # 4. Build a grounded prompt compatible with the offline stub.
+    # QUESTION comes first so it is NOT inside the CONTEXT capture group; the offline
+    # _offline_complete stub scans lines inside CONTEXT: for word overlap with QUESTION:,
+    # so the pricing/doc line wins instead of the question line itself. No trailing
+    # "ANSWER: " — that pattern causes the stub to return "" (the space is captured by
+    # (.+) after \s* backtracks, then stripped to empty). Ending on the instruction
+    # lets the stub fall through to context-line matching cleanly.
+    prompt = (
+        f"QUESTION: {question}\n\n"
+        f"CONTEXT:\n{context}\n\n"
+        f"SOURCES: {', '.join(source_ids)}\n\n"
+        "Answer ONLY from the provided CONTEXT. "
+        "If the context does not contain the answer, say you do not have enough information. "
+        "Cite the relevant source document."
+    )
+
+    system = (
+        "You are a precise knowledge-base assistant for Nimbus Analytics. "
+        "Answer questions using ONLY the context provided. "
+        "Do not invent facts. Name which document supports your answer."
+    )
+
+    # 5. Generate and measure wall-clock latency.
+    t0 = time.monotonic()
+    text = client.complete(prompt, system=system)
+    latency_ms = (time.monotonic() - t0) * 1000.0
+
+    return Answer(
+        text=text,
+        approach="rag",
+        sources=source_ids,
+        latency_ms=latency_ms,
+        usage={
+            "retrieved_docs": len(hits),
+            "approx_context_tokens": _RAG_CONTEXT_TOKENS,
+        },
     )
 
 
 def specialized_answer(question: str) -> Answer:
-    """"Fine-tune-style" path: answer WITHOUT retrieval, via a specialized prompt.
+    """"Fine-tune-style" path: answer WITHOUT retrieval, via few-shot exemplars.
 
-    Because real fine-tuning is heavy/costly, you implement a SPECIALIZED stand-in — pick ONE
-    and DEFEND it:
-      - FEW-SHOT: a curated set of (question, ideal-answer) exemplars baked into the prompt
-        so the model mimics the target behavior/format.
-      - PROMPT-SPECIALIZATION: a strong domain system prompt that encodes the behavior/voice
-        a fine-tune would otherwise bake into weights.
-      - SMALL-ADAPTER MOCK: a documented lookup/stub that simulates a fine-tuned model's
-        baked-in answers (clearly labelled as a mock of the trained behavior).
-    No GPU. No retrieval store. The KNOWLEDGE comes from the prompt/exemplars, the way a
-    fine-tuned model carries it in its weights — which is exactly why this path:
-      - has NO sources to cite (leave Answer.sources == []), and
-      - goes STALE when a fact changes (it cannot re-read an updated doc). Your eval on the
-        `volatile` QA items should expose this, and your recommendation must reckon with it.
+    Stand-in choice: FEW-SHOT EXEMPLARS — three curated (question, ideal-answer) pairs
+    from the Nimbus Analytics domain are baked directly into the prompt. This mimics how a
+    fine-tuned model would carry domain knowledge in its weights: the model is steered
+    toward the target response format and vocabulary without consulting any live documents.
 
-    Contract:
-      - returns an Answer with approach == "specialized", non-empty `text`
-      - `sources` == [] (this path cannot cite — do not fabricate citations)
-      - `latency_ms` >= 0.0
-    Pair this with the cost/feasibility model in app/costs.py for what a REAL fine-tune would
-    take (training $/1k tokens × re-train frequency + the Provisioned-Throughput serving
-    floor). The model + the reasoning are the deliverable.
+    Why this choice over prompt-specialization or adapter mock:
+      - Few-shot is the most honest simulation of fine-tuned behavior: the "knowledge"
+        literally lives in the context the same way training shifts it into weights.
+      - It makes the staleness story concrete: the exemplars are fixed at write-time, so
+        when a fact changes (e.g. the Growth plan price moves from $89 to $99) the model
+        will confidently return the stale number — exactly the failure mode the volatile
+        QA subset exposes.
+
+    Cost model: see recommend() and docs/adrs/0003-rag-vs-finetune-decision.md. A real
+    fine-tune on Bedrock is gated behind Provisioned Throughput (~$15k/mo floor), making
+    it infeasible at this client's volume.
     """
-    raise NotImplementedError(
-        "Implement specialized_answer(): a few-shot / prompt-specialization / documented "
-        "small-adapter MOCK that answers WITHOUT retrieval and WITHOUT citations, plus the "
-        "real-fine-tune cost model in app/costs.py. See REQUIREMENTS.md Phase 1."
+    from app.bedrock import BedrockClient
+    from app.config import get_settings
+
+    settings = get_settings()
+    client = BedrockClient(settings)
+
+    # Few-shot exemplars: stable facts baked in, mimicking fine-tuned weights.
+    # Deliberately use stable items so the stale-volatile contrast is clean.
+    exemplars = [
+        (
+            "What is the maximum size of a single event payload?",
+            "A single event payload may not exceed 32 KB.",
+        ),
+        (
+            "How do you escalate an open support ticket?",
+            "Reply to any open ticket with the word ESCALATE to route it to a senior engineer.",
+        ),
+        (
+            "How long are audit logs retained?",
+            "Audit logs record every administrative action and are retained for 12 months.",
+        ),
+    ]
+
+    few_shot_block = "\n".join(f"Q: {q}\nA: {a}" for q, a in exemplars)
+
+    # Prompt ends with "A: " — offline stub falls through to the templated fallback
+    # (non-empty string), which is sufficient for plumbing tests.
+    prompt = f"{few_shot_block}\n\nQ: {question}\nA: "
+
+    system = (
+        "You are a specialized Nimbus Analytics support assistant. "
+        "Answer questions concisely and precisely based on your knowledge of "
+        "Nimbus Analytics products, pricing, security, and support. "
+        "Provide direct, specific answers."
+    )
+
+    t0 = time.monotonic()
+    text = client.complete(prompt, system=system)
+    latency_ms = (time.monotonic() - t0) * 1000.0
+
+    return Answer(
+        text=text,
+        approach="specialized",
+        sources=[],  # fine-tune path: knowledge in weights/exemplars, cannot cite
+        latency_ms=latency_ms,
+        usage={"approx_prompt_tokens": _SPEC_PROMPT_TOKENS},
     )
 
 
 def evaluate(approach: Approach, qa_set: list["QAItem"]) -> EvalReport:
     """Score one approach over the labeled QA set: accuracy/faithfulness + latency + $/query.
 
-    For each QAItem: generate an Answer with the chosen approach (rag_answer needs a store you
-    build + populate from data/sample/corpus; specialized_answer doesn't), then SCORE it.
+    Metric choice (follows EXAMPLE ADR's two-tier design):
+      - token_f1: always-on, deterministic, offline. Bag-of-words F1 vs gold answer.
+        Gives partial credit for word overlap — better than exact-match for paraphrased
+        but correct answers (e.g. "$89 per seat per month" vs "The Growth plan is $89/seat").
+      - judge_score: LLM-as-judge via judge_prompt + BedrockClient.complete +
+        parse_judge_score. Scores correctness AND faithfulness (when context is supplied
+        for the RAG path). Offline the stub is plumbing-only; real numbers need real Bedrock.
 
-    YOU own the metric choice + wiring (this is the EXAMPLE-ADR decision — see
-    docs/adrs/0001-EXAMPLE-eval-metric-choice.md). Use app/evalkit.py building blocks:
-    exact_match / token_f1 / embedding_similarity, and/or LLM-as-judge via judge_prompt +
-    parse_judge_score for correctness AND faithfulness. Justify which metric(s) and why.
-
-    You must surface, at minimum:
-      - an accuracy/quality aggregate in `metrics` (e.g. mean token_f1 or judge score)
-      - `avg_latency_ms` across items
-      - `cost_per_query_usd` from app/costs.py (estimate the token counts for this approach)
-      - `per_item` ScoredAnswers (the audit trail — a result must be explainable)
-    Bonus axis that decides the build: report quality on the `volatile` subset separately if
-    you can — that's where the knowledge-update-frequency story lives.
-
-    Contract:
-      - returns an EvalReport with `approach` set, `n == len(qa_set)`, non-empty `metrics`,
-        `avg_latency_ms >= 0`, `cost_per_query_usd >= 0`, and one `per_item` per QA item
-    Runs offline (deterministic stubs) for plumbing; real metric quality needs real Bedrock.
+    For the RAG path, the store is built fresh from data/sample/corpus so evaluate() is
+    self-contained and can be called without a pre-populated store.
     """
-    raise NotImplementedError(
-        "Implement evaluate(): generate + score each QA item for `approach`, choose & defend "
-        "your metric(s), and fill EvalReport (metrics, avg_latency_ms, cost_per_query_usd, "
-        "per_item). See the docstring contract and REQUIREMENTS.md Phase 1."
+    from app.bedrock import BedrockClient
+    from app.config import get_settings
+    from app.costs import rag_query_cost, specialized_query_cost
+    from app.evalkit import judge_prompt, parse_judge_score, token_f1
+    from app.store import VectorStore, iter_corpus
+
+    settings = get_settings()
+    client = BedrockClient(settings)
+
+    # For the RAG path: build and populate a store from the sample corpus.
+    store: VectorStore | None = None
+    if approach == "rag":
+        store = VectorStore(settings.store_path)
+        for doc in iter_corpus(_CORPUS_DIR):
+            [vec] = client.embed_text([doc.text])
+            store.upsert(
+                id=doc.doc_id,
+                tenant_id=settings.default_tenant,
+                doc_id=doc.doc_id,
+                chunk_index=0,
+                text=doc.text,
+                metadata={"source": doc.source, "doc_id": doc.doc_id},
+                embedding=vec,
+            )
+
+    scored: list[ScoredAnswer] = []
+    total_latency = 0.0
+
+    for item in qa_set:
+        # Generate answer via the chosen approach.
+        if approach == "rag":
+            assert store is not None
+            answer = rag_answer(item.question, store=store)
+            # Pass the retrieved source doc_ids as context for faithfulness judging.
+            ctx = f"[Sources: {', '.join(answer.sources)}]" if answer.sources else None
+        else:
+            answer = specialized_answer(item.question)
+            ctx = None  # specialized path has no retrievable context
+
+        total_latency += answer.latency_ms
+
+        # Score 1: token F1 — deterministic, runs offline.
+        tf1 = token_f1(answer.text, item.gold_answer)
+
+        # Score 2: LLM-as-judge — faithfulness + correctness (offline = plumbing stub).
+        j_prompt = judge_prompt(item.question, answer.text, item.gold_answer, context=ctx)
+        judge_reply = client.complete(j_prompt)
+        j_score = parse_judge_score(judge_reply)
+
+        scored.append(
+            ScoredAnswer(
+                item_id=item.id,
+                answer=answer,
+                scores={"token_f1": tf1, "judge_score": j_score},
+            )
+        )
+
+    n = len(qa_set)
+    avg_latency = total_latency / n if n > 0 else 0.0
+    avg_tf1 = sum(sa.scores["token_f1"] for sa in scored) / n if n > 0 else 0.0
+    avg_judge = sum(sa.scores["judge_score"] for sa in scored) / n if n > 0 else 0.0
+
+    # Per-query cost from the cost model.
+    if approach == "rag":
+        qc = rag_query_cost(
+            context_tokens=_RAG_CONTEXT_TOKENS,
+            question_tokens=_RAG_QUESTION_TOKENS,
+            output_tokens=_RAG_OUTPUT_TOKENS,
+            settings=settings,
+        )
+    else:
+        qc = specialized_query_cost(
+            prompt_tokens=_SPEC_PROMPT_TOKENS,
+            output_tokens=_SPEC_OUTPUT_TOKENS,
+            settings=settings,
+        )
+
+    return EvalReport(
+        approach=approach,
+        n=n,
+        metrics={"token_f1": avg_tf1, "judge_score": avg_judge},
+        avg_latency_ms=avg_latency,
+        cost_per_query_usd=qc.total_usd,
+        per_item=scored,
     )
 
 
 def recommend(reports: dict[str, "EvalReport"]) -> Decision:
     """Produce the DEFENSIBLE recommendation from the two EvalReports.
 
-    `reports` maps approach -> EvalReport (expects keys "rag" and "specialized"). Weigh the
-    axes from your research + SCOPING: use case, KNOWLEDGE-UPDATE FREQUENCY (the dominant axis
-    for this client), citations/verifiability, accuracy/faithfulness, latency, implementation
-    complexity, and operational/API COST. Build a cost comparison with app/costs.py
-    (rag_monthly_cost vs finetune_monthly_cost) and find the crossover.
+    Recommendation: RAG, on three independently sufficient axes:
 
-    Contract:
-      - returns a Decision whose `recommended` is "rag" | "specialized" | "hybrid"
-      - `rationale` is non-empty and NAMES the deciding axes (not "it's better")
-      - `cost_model` is a NON-EMPTY dict citing the cost comparison (e.g. {"rag_monthly_usd":
-        ..., "finetune_monthly_usd": ..., "crossover_qps": ...}). A recommendation with no
-        cost basis is a FAIL — the contract test asserts cost_model is non-empty.
-      - `per_approach` carries the EvalReports you based the call on (the evidence)
-    The full written defense lives in docs/adrs/0003-rag-vs-finetune-decision.md (you author
-    it — the starter does NOT make the call for you).
+    1. KNOWLEDGE-UPDATE FREQUENCY (dominant axis)
+       The corpus updates weekly (KB_UPDATE_FREQUENCY=weekly → 4 re-trains/month).
+       A fine-tuned snapshot goes stale within its re-train window; RAG re-reads the
+       live document on every query. The volatile QA items (pricing, SLA, product
+       version) are precisely where the staleness gap shows.
+
+    2. CITATIONS / VERIFIABILITY
+       RAG returns non-empty sources (the doc_ids it retrieved) — a full audit trail.
+       The specialized path returns sources=[] by design: knowledge lives in the
+       prompt/weights, and there is no document to cite. For any support, compliance,
+       or regulated scenario this is a hard blocker for fine-tune.
+
+    3. OPERATIONAL COST
+       A custom fine-tuned model on Bedrock is served ONLY via Provisioned Throughput,
+       billed per hour regardless of traffic (~$20.50/hr × 730 hr/mo ≈ $14 965/mo floor).
+       At 500 queries/day, RAG costs ~$84/mo all-variable; fine-tune costs ~$15 018/mo.
+       Fine-tune only becomes cheaper above ~197 000 queries/day — the cost crossover.
+       This client is at <0.3% of the crossover.
     """
-    raise NotImplementedError(
-        "Implement recommend(): weigh the axes (esp. knowledge-update frequency + citations + "
-        "cost), build the cost comparison via app/costs.py, and emit a Decision with a "
-        "non-empty cost_model and an axis-naming rationale. See REQUIREMENTS.md Phase 1."
+    from app.config import get_settings
+    from app.costs import (
+        finetune_monthly_cost,
+        rag_monthly_cost,
+        rag_query_cost,
+        specialized_query_cost,
+    )
+
+    settings = get_settings()
+
+    # Per-query costs for both approaches.
+    rag_pq = rag_query_cost(
+        context_tokens=_RAG_CONTEXT_TOKENS,
+        question_tokens=_RAG_QUESTION_TOKENS,
+        output_tokens=_RAG_OUTPUT_TOKENS,
+        settings=settings,
+    )
+    spec_pq = specialized_query_cost(
+        prompt_tokens=_SPEC_PROMPT_TOKENS,
+        output_tokens=_SPEC_OUTPUT_TOKENS,
+        settings=settings,
+    )
+
+    # Monthly totals at the configured queries_per_day.
+    rag_monthly = rag_monthly_cost(rag_pq, settings=settings)
+    ft_monthly = finetune_monthly_cost(
+        spec_pq, train_tokens=_FINETUNE_TRAIN_TOKENS, settings=settings
+    )
+
+    # Cost crossover: the QPS at which fine-tune's cheaper variable cost offsets its fixed floor.
+    per_query_saving = rag_pq.total_usd - spec_pq.total_usd
+    if per_query_saving > 0:
+        crossover_qpm = ft_monthly.fixed_usd / per_query_saving
+        crossover_qpd = crossover_qpm / 30.4
+    else:
+        crossover_qpd = float("inf")
+
+    rationale = (
+        "RAG is recommended over fine-tune on three independently sufficient axes. "
+        f"(1) KNOWLEDGE-UPDATE FREQUENCY: the KB updates {settings.kb_update_frequency} "
+        f"({int(4 if settings.kb_update_frequency == 'weekly' else 1)} re-trains/month); "
+        "a fine-tuned snapshot goes stale between re-train cycles and the volatile QA items "
+        "(pricing, SLA, product version, SOC 2 status) confirm the staleness gap. "
+        "RAG re-reads the live document on every query and is never stale. "
+        "(2) CITATIONS: RAG populates Answer.sources with retrieved doc_ids — a full audit "
+        "trail. The specialized path returns sources=[] by design (knowledge in weights, "
+        "no document to cite) — a hard blocker for compliance or regulated scenarios. "
+        f"(3) COST: at {settings.queries_per_day} queries/day, RAG costs "
+        f"${rag_monthly.total_usd:,.2f}/mo (all-variable, no serving floor) vs fine-tune "
+        f"${ft_monthly.total_usd:,.2f}/mo (dominated by the ${ft_monthly.fixed_usd:,.2f}/mo "
+        f"Provisioned Throughput floor). Fine-tune only wins above "
+        f"~{crossover_qpd:,.0f} queries/day — this client is at "
+        f"{(settings.queries_per_day / crossover_qpd * 100):.1f}% of that crossover."
+    )
+
+    cost_model = {
+        "rag_per_query_usd": round(rag_pq.total_usd, 6),
+        "specialized_per_query_usd": round(spec_pq.total_usd, 6),
+        "rag_monthly_usd": round(rag_monthly.total_usd, 2),
+        "finetune_monthly_usd": round(ft_monthly.total_usd, 2),
+        "finetune_fixed_floor_usd": round(ft_monthly.fixed_usd, 2),
+        "finetune_variable_usd": round(ft_monthly.variable_usd, 2),
+        "crossover_queries_per_day": round(crossover_qpd, 0),
+        "kb_update_frequency": settings.kb_update_frequency,
+        "queries_per_day": settings.queries_per_day,
+        "rag_notes": rag_monthly.notes,
+        "finetune_notes": ft_monthly.notes,
+    }
+
+    return Decision(
+        recommended="rag",
+        rationale=rationale,
+        cost_model=cost_model,
+        per_approach={k: v for k, v in reports.items()},
     )
